@@ -842,6 +842,12 @@
     background:var(--surface-3); color:var(--ink); border:1px solid var(--border); border-radius:999px; padding:8px 16px;
     font-size:0.78rem; font-weight:600; text-align:center; box-shadow:var(--shadow-card);}
   .offline-banner[hidden]{display:none;}
+  .offline-check{margin-top:12px; display:flex; flex-direction:column; gap:8px;}
+  .offline-check .oc-row{display:flex; gap:10px; align-items:flex-start; font-size:0.88rem; line-height:1.4; color:var(--ink-soft);}
+  .offline-check .oc-mark{flex:none; width:20px; height:20px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:0.72rem; font-weight:800;}
+  .offline-check .oc-ok .oc-mark{background:var(--good-soft); color:var(--good);}
+  .offline-check .oc-no .oc-mark{background:var(--again-soft); color:var(--again);}
+  .offline-check .oc-verdict{margin-top:4px; font-weight:700; color:var(--ink);}
   .offline-status{display:flex; align-items:center; gap:8px; font-weight:700; font-size:0.9rem; margin:0 0 6px;}
   .offline-status.ready{color:var(--good);}
   .auth-note{color:var(--good); font-size:0.82rem; margin:12px 0 0; line-height:1.45;}
@@ -911,6 +917,13 @@
         <span id="changePasswordStatus" class="settings-status"></span>
       </div>
       <button class="link-btn" id="signOutBtn">Sign out</button>
+    </div>
+
+    <p class="section-title">Offline</p>
+    <div class="settings-card">
+      <p class="settings-row">Going somewhere without signal? Check this device is ready to study offline.</p>
+      <button class="btn ghost" id="offlineCheckBtn">Check offline readiness</button>
+      <div id="offlineCheckResult" class="offline-check"></div>
     </div>
 
     <p class="section-title">Danger zone</p>
@@ -1591,6 +1604,12 @@ function effCard(id){
 
 const SUPABASE_URL = "https://wfjadtemyzwzwpaehfib.supabase.co";
 const SUPABASE_KEY = "sb_publishable_nCGbYoxQyY3Jg5lGkDV9NQ_R8ORvBBP";
+if(!window.supabase){
+  // Only possible on a device that has never loaded the app online (the app
+  // saves its libraries on the first visit). Say so rather than a blank page.
+  document.body.innerHTML = "<p style=\"font-family:sans-serif;max-width:360px;margin:20vh auto;padding:0 20px;line-height:1.5;\">Retainiac needs to be opened once with an internet connection so it can save itself for offline use. Connect, then reload.</p>";
+  throw new Error("supabase library unavailable");
+}
 const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 let currentUser = null;
 
@@ -1648,25 +1667,40 @@ function pruneHistory(){
   });
 }
 
+let persistSeq = 0;
 async function persist(){
+  const seq = ++persistSeq;
   state.updatedAt = new Date().toISOString();
   pruneHistory();
   saveLocal();
   if(currentUser){
+    // Marked as unsynced up front and cleared only once the cloud confirms, so
+    // closing the app mid-flight (or mid-request) can never lose track that a
+    // sync is owed. In airplane mode don't even try: each attempt would sit
+    // retrying a login refresh in the background.
+    setSyncDirty(true);
+    if(navigator.onLine === false) return;
     try{
-      const { error } = await supabase.from("progress").upsert({
+      // A request that never answers (a dead connection that still looks
+      // "online") counts as a failed sync, so it's retried later.
+      const { error } = await withTimeout(supabase.from("progress").upsert({
         user_id: currentUser.id,
         data: state,
         updated_at: state.updatedAt
-      });
+      }), 15000);
       if(error) throw error;
-      setSyncDirty(false);
+      if(seq === persistSeq) setSyncDirty(false); // a newer save may still be waiting to sync
     }catch(e){
-      // Offline is fine — localStorage has it. Remember that the cloud copy is
-      // behind so it's pushed as soon as we're back online (see flushIfDirty).
-      setSyncDirty(true);
+      // Offline is fine — localStorage has it, and the unsynced flag set above
+      // stays on so it's pushed as soon as we're back online (see flushIfDirty).
     }
   }
+}
+function withTimeout(promise, ms){
+  return new Promise((resolve, reject)=>{
+    const t = setTimeout(()=>reject(new Error("timeout")), ms);
+    Promise.resolve(promise).then(v=>{ clearTimeout(t); resolve(v); }, e=>{ clearTimeout(t); reject(e); });
+  });
 }
 const DIRTY_KEY = "retainiac-sync-dirty-v1";
 function setSyncDirty(on){
@@ -1684,13 +1718,28 @@ async function flushIfDirty(){
   }
 }
 
+// Waits at most a few seconds for the cloud copy, so a weak or dead connection
+// can never keep you out of the app. A reply that arrives after we've given
+// up is ignored (it must not swap the data under you mid-session); the next
+// save syncs things up.
 async function loadFromSupabase(){
+  let abandoned = false;
+  let timer;
+  const gaveUp = new Promise(resolve=>{ timer = setTimeout(()=>{ abandoned = true; resolve(); }, 4000); });
+  try{
+    await Promise.race([loadFromSupabaseInner(()=>abandoned), gaveUp]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function loadFromSupabaseInner(isAbandoned){
   try{
     const { data, error } = await supabase
       .from("progress")
       .select("data,updated_at")
       .eq("user_id", currentUser.id)
       .maybeSingle();
+    if(isAbandoned()) return;
     if(error) throw error;
     if(data && data.data && (data.data.packs || data.data.cards)){
       // A brand-new browser with nothing cached starts from a freshly built
@@ -1882,18 +1931,28 @@ function nextWorkDate(){
 // Was the streak still intact when studying (or viewing) on `day`? Yes if
 // the last study day was yesterday, or if no scheduled day fell in between.
 // Saves from before nextWork existed simply fall back to the yesterday rule.
+// Days are counted in UTC (see DATE HELPERS), so a time zone change can't move
+// the date itself. But if you cross zones, the gap between two study sessions
+// can stretch past a UTC day boundary, so the first session after a change of
+// zone gets one extra day of slack. A date that's somehow ahead of today (the
+// device clock was set back) also counts as still alive.
+function tzOffsetNow(){ return new Date().getTimezoneOffset(); }
+function travelGraceDays(s){ return (s.lastTz != null && s.lastTz !== tzOffsetNow()) ? 1 : 0; }
 function streakAliveOn(s, day){
   if(!s.lastActiveDate) return false;
-  if(s.lastActiveDate === addDays(day,-1)) return true;
+  if(s.lastActiveDate >= addDays(day, -1 - travelGraceDays(s))) return true;
   return !!s.nextWork && s.nextWork >= day;
 }
 function updateStreak(today){
   const s = pack().streak;
-  if(s.lastActiveDate !== today){
+  if(s.lastActiveDate && s.lastActiveDate > today){
+    // Device clock moved back (e.g. changed zone or date): same streak day, no extra credit.
+  } else if(s.lastActiveDate !== today){
     s.current = streakAliveOn(s, today) ? s.current + 1 : 1;
     s.lastActiveDate = today;
     if(s.current > s.longest) s.longest = s.current;
   }
+  s.lastTz = tzOffsetNow();
   // Recomputed on every grade, not just the first of the day: each grade
   // changes the schedule, and the value that matters is the final one.
   s.nextWork = nextWorkDate();
@@ -1921,7 +1980,7 @@ function computeCurrentStreakDisplay(){
   const today = todayStr();
   const s = pack().streak;
   if(!s.lastActiveDate) return 0;
-  if(s.lastActiveDate === today) return s.current;
+  if(s.lastActiveDate >= today) return s.current;
   return streakAliveOn(s, today) ? s.current : 0;
 }
 
@@ -3569,11 +3628,16 @@ let aiCardRefineError = "";
 async function postAi(payload){
   const { data } = await supabase.auth.getSession();
   const token = data && data.session && data.session.access_token;
-  const resp = await fetch("/api/ask-ai", {
-    method:"POST",
-    headers:{"content-type":"application/json", "Authorization":"Bearer "+(token||"")},
-    body: JSON.stringify(payload)
-  });
+  let resp;
+  try{
+    resp = await fetch("/api/ask-ai", {
+      method:"POST",
+      headers:{"content-type":"application/json", "Authorization":"Bearer "+(token||"")},
+      body: JSON.stringify(payload)
+    });
+  }catch(e){
+    throw new Error("AI needs an internet connection. Try again once you're back online.");
+  }
   let body = null;
   try{ body = await resp.json(); }catch(e){}
   if(!resp.ok || !body || !body.ok) throw new Error((body && body.error) || "Something went wrong asking AI.");
@@ -5010,7 +5074,9 @@ function initAuthUI(){
     const { error } = await supabase.auth.signInWithPassword({ email, password });
     sendBtn.disabled = false;
     sendBtn.textContent = "Sign in";
-    if(error) showError(error.message);
+    if(error) showError(navigator.onLine === false || /fetch|network/i.test(error.message || "")
+      ? "You're offline. Signing in needs a connection the first time on this device. Once signed in, the app works without one."
+      : error.message);
   };
 
   const doSignUp = async ()=>{
@@ -5393,7 +5459,54 @@ function closeOfflineModal(){
 function updateOfflineBanner(){
   document.getElementById("offlineBanner").hidden = navigator.onLine !== false;
 }
+const OFFLINE_LIBS = [
+  "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js",
+  "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"
+];
+async function runOfflineCheck(){
+  const rows = [];
+  const add = (ok, text)=>rows.push({ok, text});
+  const hasSW = OFFLINE_SUPPORTED && !!navigator.serviceWorker.controller;
+  const shellOK = hasSW && await offlineAppReady();
+  add(shellOK, shellOK ? "App saved on this device" : (OFFLINE_SUPPORTED ? "App not saved yet. Open it once while online, then check again." : "This browser can't save the app for offline use."));
+  let libsOK = false;
+  try{
+    const c = await caches.open(OFFLINE_ASSETS);
+    libsOK = (await Promise.all(OFFLINE_LIBS.map(u=>c.match(u, {ignoreVary:true})))).every(Boolean);
+  }catch(e){ /* ignore */ }
+  add(libsOK, libsOK ? "Sign-in and spreadsheet libraries saved" : "Libraries not saved yet. Stay online a moment, then check again.");
+  let fontsOK = false;
+  try{
+    const link = document.querySelector("link[rel=stylesheet][href*='fonts.googleapis.com']");
+    fontsOK = !!link && !!(await (await caches.open(OFFLINE_ASSETS)).match(link.href, {ignoreVary:true}));
+  }catch(e){ /* ignore */ }
+  add(fontsOK, fontsOK ? "Fonts saved" : "Fonts not saved yet (the app still works, with plainer type).");
+  const signedIn = !!currentUser && !!storedOfflineSession();
+  add(signedIn, signedIn ? "Signed in on this device" : "Not signed in on this device. Sign in once while online.");
+  let allPics = true;
+  for(const meta of allPacksMeta()){
+    const urls = packImageUrls(meta);
+    if(!urls.length) continue;
+    const n = await offlineCachedCount(urls);
+    if(n < urls.length) allPics = false;
+    add(n >= urls.length, meta.name + ": " + (n >= urls.length ? "all " + urls.length + " pictures saved" : n + " of " + urls.length + " pictures saved. Use \u22ee \u2192 Download for offline on the pack."));
+  }
+  const dirty = isSyncDirty();
+  add(!dirty, dirty ? "Some progress hasn't synced yet. It will sync when you're online again." : "Progress is synced");
+  const critical = shellOK && libsOK && signedIn;
+  return {rows, ready: critical && allPics};
+}
+function initOfflineCheck(){
+  document.getElementById("offlineCheckBtn").addEventListener("click", async ()=>{
+    const out = document.getElementById("offlineCheckResult");
+    out.innerHTML = "<div class=\"oc-row\">Checking&hellip;</div>";
+    const res = await runOfflineCheck();
+    out.innerHTML = res.rows.map(r=>"<div class=\"oc-row "+(r.ok ? "oc-ok" : "oc-no")+"\"><span class=\"oc-mark\">"+(r.ok ? "\u2713" : "!")+"</span><span>"+escHtml(r.text)+"</span></div>").join("")
+      + "<div class=\"oc-row oc-verdict\">"+(res.ready ? "Ready for airplane mode." : "Not fully ready yet. Fix the items marked ! while you still have a connection.")+"</div>";
+  });
+}
 function initOfflineUI(){
+  initOfflineCheck();
   document.getElementById("offlineCloseBtn").addEventListener("click", closeOfflineModal);
   document.getElementById("offlineOverlay").addEventListener("click",(e)=>{
     if(e.target.id === "offlineOverlay") closeOfflineModal();
@@ -5462,15 +5575,33 @@ function boot(){
   });
   setInterval(checkDateRollover, 5*60*1000);
 
-  supabase.auth.getSession().then(({data, error})=>{
+  // Normally resolves instantly from the saved login. If the saved login has
+  // expired it has to be refreshed over the network, which fails (or hangs)
+  // with no signal; in that case use the stored login so you still get in.
+  // In airplane mode the device says so straight away, and the login library
+  // would otherwise spend a long while retrying its refresh before giving up.
+  const savedAtStart = navigator.onLine === false ? storedOfflineSession() : null;
+  if(savedAtStart){ handleAuthed(savedAtStart); return startAuthListener(); }
+  Promise.race([
+    supabase.auth.getSession(),
+    new Promise(resolve=>setTimeout(()=>resolve({timedOut:true}), 4000))
+  ]).then((res)=>{
+    const data = res && res.data, error = res && res.error;
     const session = data && data.session;
     if(session){ handleAuthed(session); return; }
-    const noNetwork = navigator.onLine === false || (error && (error.name === "AuthRetryableFetchError" || /fetch|network/i.test(error.message || "")));
+    const noNetwork = res.timedOut || navigator.onLine === false
+      || (error && (error.name === "AuthRetryableFetchError" || /fetch|network/i.test(error.message || "")));
     const saved = noNetwork ? storedOfflineSession() : null;
     if(saved) handleAuthed(saved);
     else showAuthGate();
+  }).catch(()=>{
+    const saved = storedOfflineSession();
+    if(saved) handleAuthed(saved); else showAuthGate();
   });
 
+  startAuthListener();
+}
+function startAuthListener(){
   supabase.auth.onAuthStateChange((event, session)=>{
     if(event === "SIGNED_IN" && session){
       handleAuthed(session);

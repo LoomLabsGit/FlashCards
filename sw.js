@@ -12,6 +12,7 @@ const CDN_LIBS = [
   "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js",
   "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"
 ];
+const FONT_CSS = "https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,440;0,9..144,560;0,9..144,650;1,9..144,500&family=Public+Sans:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap";
 const CDN_HOSTS = ["cdn.jsdelivr.net", "cdnjs.cloudflare.com", "fonts.googleapis.com", "fonts.gstatic.com", "flagcdn.com"];
 const NAV_TIMEOUT_MS = 4000;
 
@@ -27,6 +28,25 @@ self.addEventListener("install", (event) => {
         if (r.ok) await assets.put(url, r);
       } catch (e) { /* fetched on first use instead */ }
     }));
+    // Fonts: the stylesheet plus its latin and latin-ext files (the rest are
+    // other alphabets and are only fetched when a card needs them).
+    try {
+      const cssResp = await fetch(FONT_CSS, { mode: "cors", credentials: "omit" });
+      if (cssResp.ok) {
+        const css = await cssResp.clone().text();
+        await assets.put(FONT_CSS, cssResp);
+        const files = [];
+        const re = /\/\*\s*([a-z-]+)\s*\*\/\s*@font-face\s*\{[^}]*?url\((https:[^)]+)\)/g;
+        let m;
+        while ((m = re.exec(css))) { if (m[1] === "latin" || m[1] === "latin-ext") files.push(m[2]); }
+        await Promise.all(files.map(async (u) => {
+          try {
+            const fr = await fetch(u, { mode: "cors", credentials: "omit" });
+            if (fr.ok) await assets.put(u, fr);
+          } catch (e) { /* fetched on first use instead */ }
+        }));
+      }
+    } catch (e) { /* fonts fall back to system type offline */ }
     await self.skipWaiting();
   })());
 });

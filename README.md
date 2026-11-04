@@ -33,3 +33,9 @@ Nothing piles up while a pack sits unopened. New (unseen) cards are released per
 
 A pack's ⋮ menu has **Catch up…** (also in Edit): **Reschedule from today** sets the new-card pace and spreads overdue reviews over the coming days, keeping every card's history and your streak, and can be undone for 14 days. **Reset this pack's progress** wipes schedule, history and streak but keeps card edits, notes and settings.
 
+## Flights and time zones
+
+Offline: `sw.js` saves the app, its libraries and the Latin fonts; the app enters straight away when the device reports it's offline (using the saved login) and never waits more than a few seconds on a dead connection. Every save marks `retainiac-sync-dirty-v1` first and clears it only when the cloud confirms, and the next online visit pushes it. Settings → **Check offline readiness** lists what's missing.
+
+Time zones: the study day is the UTC date (see DATE HELPERS), so a zone change can't move today's date. To cover the stretch of time between two sessions growing past a UTC midnight, the first session after the device's zone offset changes gets one extra day of streak slack (`streak.lastTz`), and a last-study date ahead of today (clock set back) never breaks or inflates the streak.
+
