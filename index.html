@@ -203,6 +203,7 @@
   .ts-date{font-size:0.72rem; color:var(--ink-faint);}
   .ts-track{height:6px; border-radius:999px; background:var(--surface-3); overflow:hidden; margin-bottom:10px;}
   .ts-fill{height:100%; background:var(--good); border-radius:999px; transition:width .3s ease; width:0%;}
+  .ts-note{margin:0 0 10px; font-size:0.78rem; line-height:1.4; color:var(--ink-faint);}
   .ts-meta{display:flex; gap:18px; flex-wrap:wrap; font-size:0.8rem; color:var(--ink-soft);}
   .ts-meta b{font-family:"IBM Plex Mono", monospace; color:var(--ink); font-weight:600; font-variant-numeric:tabular-nums;}
 
@@ -982,6 +983,7 @@
           <span class="ts-date mono" id="todayDateLabel"></span>
         </div>
         <div class="ts-track"><div class="ts-fill" id="todayFill"></div></div>
+        <p class="ts-note" id="todayNote" hidden></p>
         <div class="ts-meta">
           <span><b id="todayDone">0</b>/<b id="todayTotal">0</b> Cards</span>
           <span><b id="todayAccuracy">&mdash;</b> good or better</span>
@@ -1476,6 +1478,12 @@ function themeColorVar(themeId){
      any "Again" retests, which are never held back.
    studyPlan() works out the day each such card is next worked on; everything
    (study queue, counts, calendar, streak) reads it via plannedDayFor(). */
+const DEFAULT_DAILY_BUDGET = 80;
+function budgetFor(p){
+  const b = p && p.dailyBudget;
+  if(b === 0) return Infinity;
+  return b >= 1 ? Math.floor(b) : DEFAULT_DAILY_BUDGET;
+}
 const BACKLOG_MIN_PER_DAY = 20;
 let planCache = null;
 function invalidatePlan(){ planCache = null; }
@@ -1495,23 +1503,21 @@ function studyPlan(){
   const today = todayStr();
   const p = pack();
   const N = newPerDayFor(p);
+  const B = budgetFor(p);
   if(planCache && planCache.pack === currentPackId && planCache.day === today && planCache.cards === p.cards
-     && planCache.n === N && planCache.size === CARDS.length) return planCache;
+     && planCache.n === N && planCache.b === B && planCache.size === CARDS.length) return planCache;
   const unseen = [], overdue = [];
-  let introducedToday = 0, backlogDoneToday = 0;
+  let introducedToday = 0, backlogDoneToday = 0, onTimeDue = 0, reviewedToday = 0;
   CARDS.forEach(c=>{
     const r = p.cards[c.id];
     if(!r){ unseen.push(c.id); return; }
     if(r.first === today) introducedToday++;
+    else if(r.last === today) reviewedToday++;
     if(r.bk === today) backlogDoneToday++;
     if(r.due < today && !isPendingRetest(r, today)) overdue.push(c.id);
+    else if(r.due === today && r.last !== today) onTimeDue++;
   });
-  unseen.sort((a,b)=>INTRO_INDEX[a] - INTRO_INDEX[b]);
-  const quota = Math.max(0, N - introducedToday);
-  const newDay = {};
-  unseen.forEach((id,i)=>{
-    newDay[id] = i < quota ? today : addDays(today, 1 + Math.floor((i - quota) / N));
-  });
+  // Overdue reviews come back at a steady pace, oldest first.
   overdue.sort((a,b)=> p.cards[a].due.localeCompare(p.cards[b].due) || (a < b ? -1 : a > b ? 1 : 0));
   const A = backlogPerDay(p, today);
   const slots = Math.max(0, A - backlogDoneToday);
@@ -1519,7 +1525,20 @@ function studyPlan(){
   overdue.forEach((id,i)=>{
     backDay[id] = i < slots ? today : addDays(today, 1 + Math.floor((i - slots) / A));
   });
-  planCache = {pack:currentPackId, day:today, cards:p.cards, n:N, size:CARDS.length, newDay, backDay, overdueCount:overdue.length, unseenCount:unseen.length, perDay:A};
+  // New cards only get the room the day's reviews leave inside the budget. The
+  // review total is the same whether those reviews are still waiting or already
+  // done today, so the allowance doesn't move while you study.
+  const reviewLoad = onTimeDue + Math.min(overdue.length, slots) + reviewedToday;
+  const allowance = B === Infinity ? N : Math.max(0, Math.min(N, B - reviewLoad));
+  const quota = Math.max(0, allowance - introducedToday);
+  unseen.sort((a,b)=>INTRO_INDEX[a] - INTRO_INDEX[b]);
+  const newDay = {};
+  unseen.forEach((id,i)=>{
+    newDay[id] = i < quota ? today : addDays(today, 1 + Math.floor((i - quota) / N));
+  });
+  planCache = {pack:currentPackId, day:today, cards:p.cards, n:N, b:B, size:CARDS.length, newDay, backDay,
+    overdueCount:overdue.length, unseenCount:unseen.length, perDay:A,
+    budget:B, reviewLoad, allowance, quota, heldBack: unseen.length > 0 && allowance < N};
   return planCache;
 }
 // The day a card is next worked on, given the rules above.
@@ -1551,6 +1570,7 @@ function defaultPackState(){
     startDate: todayStr(),
     overrides:{},         // id -> {q,a,w} — user edits to card content, layered over the base deck
     newPerDay:null,       // new cards introduced per day; null = DEFAULT_NEW_PER_DAY
+    dailyBudget:null,     // max cards a day (reviews + new); null = DEFAULT_DAILY_BUDGET, 0 = no limit
     deletedCards:{},      // built-in packs only: id -> true for cards the user removed (see builtinPackMeta)
     notes:[]              // "Leave a note" items: {id, text, done, createdAt, cardId}
   };
@@ -1869,6 +1889,15 @@ function fuzzedDue(today, interval, cardId){
   return best.day;
 }
 
+/* Learning steps. A card you've just met, or just failed, isn't left to be
+   tested once and then forgotten by tomorrow: it stays in today's session
+   (as a "pending" card, reps still 0) and comes back a few cards later until
+   you've recalled it successfully. A new card needs one more successful
+   recall after its first sight (two after an "Again"); a card that lapsed
+   needs one. Only then does it graduate to its normal one-day interval.
+   "Easy" graduates it at once. r.ls is the number of successful recalls still
+   needed. Cards saved before this existed (no ls) behave as they always did. */
+const LEARN_STEPS_NEW = 2, LEARN_STEPS_LAPSE = 1;
 function applyGrade(id, grade){
   const today = todayStr();
   const p = pack();
@@ -1877,17 +1906,28 @@ function applyGrade(id, grade){
   // Remember what kind of card this was, so today's new-card and overdue
   // allowances shrink as they're used (see studyPlan).
   if(existing && existing.due < today && !isPendingRetest(existing, today)) r.bk = today;
+  const inLearning = !!existing && isPendingRetest(existing, today) && existing.ls > 0;
   const q = gradeQuality(grade);
   if(q < 3){
     r.reps = 0;
     r.interval = 1;
     r.lapses = (r.lapses||0) + 1;
+    r.ls = r.first === today ? LEARN_STEPS_NEW : LEARN_STEPS_LAPSE;
   } else {
-    if(r.reps === 0) r.interval = 1;
-    else if(r.reps === 1) r.interval = 6;
-    else r.interval = Math.round(r.interval * r.ef);
-    r.reps += 1;
-    if(grade === "easy") r.interval = Math.round(r.interval * 1.3);
+    let steps = null; // recalls still needed today, when the card stays in learning
+    if(inLearning) steps = grade === "easy" ? 0 : grade === "hard" ? r.ls : r.ls - 1;
+    else if(!existing && grade !== "easy") steps = 1;
+    if(steps > 0){
+      r.ls = steps;
+      r.interval = 1; // reps stays 0: still pending until graduation
+    } else {
+      delete r.ls;
+      if(r.reps === 0) r.interval = 1;
+      else if(r.reps === 1) r.interval = 6;
+      else r.interval = Math.round(r.interval * r.ef);
+      r.reps += 1;
+      if(grade === "easy") r.interval = Math.round(r.interval * 1.3);
+    }
   }
   r.ef = r.ef + (0.1 - (5-q)*(0.08+(5-q)*0.02));
   if(r.ef < 1.3) r.ef = 1.3;
@@ -2664,8 +2704,14 @@ function grade(g){
     entry.prevStreak = cloneJSON(p.streak);
     applyGrade(card.id, g);
   }
-  if(g === "again"){
-    const insertAt = Math.min(session.queue.length, session.pos + 3 + Math.floor(Math.random()*2));
+  // A card still being learned comes back soon: right away after an Again or
+  // Hard, a little later after a Good. (Practice mode has no learning state,
+  // so there only an Again repeats.)
+  const rec = getRecord(card.id);
+  const learning = !session.practice && !!rec && rec.reps === 0 && rec.ls > 0;
+  if(learning || (session.practice && g === "again")){
+    const gap = (g === "again" || g === "hard") ? 3 + Math.floor(Math.random()*2) : 8 + Math.floor(Math.random()*3);
+    const insertAt = Math.min(session.queue.length, session.pos + gap);
     session.queue.splice(insertAt, 0, card.id);
     entry.insertedAt = insertAt;
   }
@@ -2696,6 +2742,14 @@ function renderTodayStrip(){
   const {done:reviewed, remaining, total} = dayProgress(CARDS);
   const pct = total ? Math.round((reviewed/total)*100) : 100;
   document.getElementById("todayFill").style.width = pct + "%";
+  const plan = studyPlan();
+  const noteEl = document.getElementById("todayNote");
+  if(plan.heldBack){
+    noteEl.textContent = plan.quota > 0
+      ? "Only " + plan.allowance + " new card" + (plan.allowance === 1 ? "" : "s") + " today, so the day stays within your " + plan.budget + "-card budget."
+      : "No more new cards today. Your reviews already fill the " + plan.budget + "-card budget.";
+  }
+  noteEl.hidden = !plan.heldBack;
   document.getElementById("todayDone").textContent = reviewed;
   document.getElementById("todayTotal").textContent = total;
   const accEl = document.getElementById("todayAccuracy");
@@ -3970,7 +4024,7 @@ let editPackDraft = null;
 function openEditPackModal(id){
   const meta = findPackMeta(id);
   if(!meta) return;
-  editPackDraft = {id, name:meta.name, tagline:meta.tagline||"", context:meta.context||"", newPerDay:newPerDayFor(state.packs[id]), streak:withPackContext(id, computeCurrentStreakDisplay)};
+  editPackDraft = {id, name:meta.name, tagline:meta.tagline||"", context:meta.context||"", newPerDay:newPerDayFor(state.packs[id]), budget:(function(){ const b = budgetFor(state.packs[id]); return b === Infinity ? 0 : b; })(), streak:withPackContext(id, computeCurrentStreakDisplay)};
   renderEditPackModal();
   document.getElementById("editPackOverlay").hidden = false;
 }
@@ -4092,6 +4146,8 @@ function renderEditPackModal(){
     + "</div>"
     + "<div class=\"form-field\"><label>New cards per day</label><input type=\"number\" id=\"editPackNewPerDay\" min=\"1\" max=\"200\" value=\""+editPackDraft.newPerDay+"\">"
       + "<p class=\"form-hint\">How many cards you haven&rsquo;t seen yet are introduced each day (default "+DEFAULT_NEW_PER_DAY+"). Lower spreads your reviews out more evenly, at the cost of taking longer to get through the deck.</p></div>"
+    + "<div class=\"form-field\"><label>Daily card budget</label><input type=\"number\" id=\"editPackBudget\" min=\"0\" max=\"1000\" value=\""+editPackDraft.budget+"\">"
+      + "<p class=\"form-hint\">The most cards you want in a day, reviews and new together (default "+DEFAULT_DAILY_BUDGET+"; 0 means no limit). When your reviews already use it up, no new cards are added that day, so a heavy day can&rsquo;t snowball into an even heavier one tomorrow.</p></div>"
     + "<div class=\"form-field\"><label>Day streak</label><input type=\"number\" id=\"editPackStreak\" min=\"0\" max=\"9999\" value=\""+editPackDraft.streak+"\">"
       + "<p class=\"form-hint\">Your current streak for this pack. Change it to correct one that was reset by mistake.</p></div>"
     + catchUpSectionHTML()
@@ -4190,6 +4246,12 @@ function initEditPackUI(){
       if(newPerDay !== editPackDraft.newPerDay){
         const ps = state.packs[editPackDraft.id] || (state.packs[editPackDraft.id] = defaultPackState());
         ps.newPerDay = newPerDay;
+        invalidatePlan();
+      }
+      const budgetRaw = parseInt(document.getElementById("editPackBudget").value, 10);
+      if(budgetRaw >= 0 && budgetRaw !== editPackDraft.budget){
+        const ps = state.packs[editPackDraft.id] || (state.packs[editPackDraft.id] = defaultPackState());
+        ps.dailyBudget = budgetRaw === 0 ? 0 : Math.max(10, Math.min(budgetRaw, 1000));
         invalidatePlan();
       }
       persist();

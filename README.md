@@ -39,3 +39,9 @@ Offline: `sw.js` saves the app, its libraries and the Latin fonts; the app enter
 
 Time zones: the study day is the UTC date (see DATE HELPERS), so a zone change can't move today's date. To cover the stretch of time between two sessions growing past a UTC midnight, the first session after the device's zone offset changes gets one extra day of streak slack (`streak.lastTz`), and a last-study date ahead of today (clock set back) never breaks or inflates the streak.
 
+## Daily budget and learning steps
+
+**Daily card budget** (Edit pack, default 80, 0 = none): new cards only get the room the day's reviews leave inside it, so a heavy review day releases fewer or no new cards instead of snowballing. Reviews due on schedule are never held back. The review total is the same whether reviews are waiting or done (`studyPlan().reviewLoad`), so the allowance doesn't shift while you study; the Today strip says when new cards are limited. The calendar's projection of future new cards still assumes the full daily limit.
+
+**Learning steps** (`applyGrade`): a new card, or one that lapsed, stays in today's session as a pending card (reps 0) and returns a few cards later until recalled: a new card needs one more successful recall after its first sight (two after an Again), a lapsed card one, and Easy graduates at once. `r.ls` counts recalls still owed. Only on graduating does it get its normal 1-day interval, so a card isn't tested once and then forgotten by tomorrow. Cards saved before this existed behave as before.
+
